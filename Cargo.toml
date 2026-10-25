@@ -1,0 +1,7 @@
+[workspace]
+resolver = "3"
+members = ["crates/sense-core", "crates/sensemcp"]
+
+[profile.release]
+lto = "thin"
+opt-level = 3

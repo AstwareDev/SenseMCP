@@ -1,0 +1,6 @@
+target/
+target-test/
+*.png
+out_test.*
+*.old*.exe
+*.json.bak
