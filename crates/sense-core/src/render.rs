@@ -51,6 +51,29 @@ impl Canvas {
         self.rect(x0, y, x1, y + 1, c);
     }
 
+    /// Blend `c` over the existing pixel with opacity `alpha` (0..1): gridlines stay visible on dark
+    /// backgrounds without blacking out bright image regions.
+    fn blend(&mut self, x: usize, y: usize, c: Rgb, alpha: f32) {
+        if x < self.w && y < self.h {
+            let i = (y * self.w + x) * 3;
+            for k in 0..3 {
+                self.px[i + k] = (self.px[i + k] as f32 * (1.0 - alpha) + c[k] as f32 * alpha).round() as u8;
+            }
+        }
+    }
+
+    fn vline_blend(&mut self, x: usize, y0: usize, y1: usize, c: Rgb, alpha: f32) {
+        for y in y0..y1.min(self.h) {
+            self.blend(x, y, c, alpha);
+        }
+    }
+
+    fn hline_blend(&mut self, y: usize, x0: usize, x1: usize, c: Rgb, alpha: f32) {
+        for x in x0..x1.min(self.w) {
+            self.blend(x, y, c, alpha);
+        }
+    }
+
     fn text(&mut self, x: usize, y: usize, s: &str, c: Rgb) {
         let mut cx = x;
         for ch in s.chars() {
@@ -154,7 +177,7 @@ fn time_axis(c: &mut Canvas, y: usize, start: f64, end: f64, grid_to: usize, gri
     let mut t = (start / step).ceil() * step;
     while t <= end + 1e-9 {
         let x = LEFT + (((t - start) / span) * pw as f64) as usize;
-        c.vline(x, grid_from, grid_to, GRID);
+        c.vline_blend(x, grid_from, grid_to, [255, 255, 255], 0.14);
         c.vline(x, y, y + 4, TEXT);
         let s = fmt_time(t, step, long);
         c.text(x.saturating_sub(Canvas::text_width(&s) / 2).max(2), y + 7, &s, TEXT);
@@ -358,7 +381,7 @@ pub fn spectrogram(a: &Audio, o: &SpecOpts) -> (Canvas, SpecInfo) {
         let u = if o.log { (f / fmin).ln() / (fmax / fmin).ln() } else { (f - fmin) / (fmax - fmin) };
         let y = ((1.0 - u) * ph as f64) as usize;
         c.hline(y.min(ph - 1), LEFT - 4, LEFT, TEXT);
-        c.hline(y.min(ph - 1), LEFT, w - RIGHT, [255, 255, 255].map(|v| v / 6 + 8));
+        c.hline_blend(y.min(ph - 1), LEFT, w - RIGHT, [255, 255, 255], 0.2);
         let s = fmt_hz(f);
         c.text((LEFT - 6).saturating_sub(Canvas::text_width(&s)), y.saturating_sub(5).min(ph - 11), &s, TEXT);
     }

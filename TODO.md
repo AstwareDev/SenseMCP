@@ -9,28 +9,28 @@ Rules: one item per loop iteration, in order, unless a decision is blocked on th
 - [x] A4. `git init`, `.gitignore` check, first commit (ASK USER before committing).
 
 ## B. Motion-graphics features
-- [ ] B1. Beat/onset snapping: `edit` ops or a helper tool to snap a time to the nearest beat/onset, and cut/trim/fade "at beat N". (Decision likely: API shape.)
-- [ ] B2. Seamless loop finder (best loop start/end by waveform + spectral match) and loop crossfade op.
-- [ ] B3. Ducking: lower session A under session B's envelope (attack/release/depth params).
-- [ ] B4. (Redesigned, no After Effects) `cue_sheet` tool: compact frame-indexed score (bpm/beats, sections, per-band hits kick/snare/hat, energy curve) sized for cheap LLM reading, plus marker CSV with timecode. Later: optional `render_video` styles via ffmpeg.
-- [ ] B5. Multi-band onset tracks in one `analyze` call (kick / snare / hat), and better tempo (half/double-time handling, tempo-change detection).
+- [x] B1. Beat/onset snapping: `edit` ops or a helper tool to snap a time to the nearest beat/onset, and cut/trim/fade "at beat N". (Decision likely: API shape.)
+- [x] B2. Seamless loop finder (best loop start/end by waveform + spectral match) and loop crossfade op.
+- [x] B3. Ducking: lower session A under session B's envelope (attack/release/depth params).
+- [x] B4. (Redesigned, no After Effects) `cue_sheet` tool: compact frame-indexed score (bpm/beats, sections, per-band hits kick/snare/hat, energy curve) sized for cheap LLM reading, plus marker CSV with timecode. Later: optional `render_video` styles via ffmpeg.
+- [x] B5. Multi-band onset tracks in one `analyze` call (kick / snare / hat), and better tempo (half/double-time handling, tempo-change detection).
 
 ## C. DSP depth
-- [ ] C1. Biquad EQ/filters (lowpass, highpass, shelf, peak) as edit ops.
-- [ ] C2. Limiter/compressor (the test track is clipped at +4.5 dBFS decoded; needs a limiter) and gate.
-- [ ] C3. High-quality resampler (`rubato`) for mix/append and a `resample` op.
-- [ ] C4. Time-stretch and pitch-shift. (Decision: algorithm/quality vs. dependency.)
-- [ ] C5. Optional noise reduction.
+- [x] C1. Biquad EQ/filters (lowpass, highpass, shelf, peak) as edit ops.
+- [x] C2. Limiter/compressor (the test track is clipped at +4.5 dBFS decoded; needs a limiter) and gate.
+- [x] C3. High-quality resampler (`rubato`) for mix/append and a `resample` op.
+- [x] C4. Time-stretch and pitch-shift. (Decided: in-house WSOLA + resample pitch-shift, see CLAUDE.md Decisions.)
+- [x] C5. Optional noise reduction.
 
 ## D. I/O
-- [ ] D1. FLAC export. (Decision: crate choice.)
-- [ ] D2. MP3 and Opus export. (Decision: licensing/bundling of LAME/libopus vs. optional ffmpeg shell-out.)
-- [ ] D3. Optional `ffmpeg` fallback for rare input formats.
+- [x] D1. FLAC export. (Decided: flacenc, see CLAUDE.md Decisions.)
+- [x] D2. MP3 and Opus export. (Decision: licensing/bundling of LAME/libopus vs. optional ffmpeg shell-out.) (built + stub-tested; NOT verified with a real ffmpeg: none installed here)
+- [x] D3. Optional `ffmpeg` fallback for rare input formats. (built + stub-tested; NOT verified with a real ffmpeg: none installed here)
 
 ## E. Multi-process
-- [ ] E1. Claude Desktop starts one server per client; sessions are per-process. Decide and implement: forward to a first/shared instance, or document the limitation in tool instructions. (Decision required.)
+- [x] E1. Claude Desktop starts one server per client; sessions are per-process. Decide and implement: forward to a first/shared instance, or document the limitation in tool instructions. (Decided: document the limitation, see CLAUDE.md Decisions.)
 
 ## F. Polish
-- [ ] F1. Spectrogram gridlines: draw semi-transparent so they don't black out bright regions.
-- [ ] F2. Peak pyramid or cached min/max for very long files (only if profiling shows `view` is slow).
-- [ ] F3. README refresh to match the final tool surface.
+- [x] F1. Spectrogram gridlines: draw semi-transparent so they don't black out bright regions.
+- [x] F2. Peak pyramid or cached min/max for very long files (only if profiling shows `view` is slow). (Measured, not needed: on the 4:42 stereo track full waveform view 0.09 s, spectrogram 0.18 s, analyze 2.4 s, open 0.8 s.)
+- [x] F3. README refresh to match the final tool surface.

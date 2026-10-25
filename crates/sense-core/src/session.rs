@@ -1,5 +1,5 @@
 use crate::audio::Audio;
-use crate::edit::{self, EditOp};
+use crate::edit;
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -106,7 +106,7 @@ impl Store {
     }
 
     /// Apply ops in order as one atomic batch: if any fails nothing changes.
-    pub fn edit(&mut self, id: &str, ops: &[EditOp]) -> Result<Arc<Audio>> {
+    pub fn edit(&mut self, id: &str, ops: &[serde_json::Value]) -> Result<Arc<Audio>> {
         let mut cur = self.get(id)?.current();
         let mut labels = Vec::new();
         {
@@ -116,9 +116,11 @@ impl Store {
                 }
                 Ok(self.get(other)?.current())
             };
-            for (i, op) in ops.iter().enumerate() {
-                let next = edit::apply(&cur, op, &lookup).with_context(|| format!("op {} ({})", i + 1, edit::describe(op)))?;
-                labels.push(edit::describe(op));
+            for (i, raw) in ops.iter().enumerate() {
+                // time specs ("beat:8") are resolved against the state produced by the previous ops
+                let op = crate::timespec::parse_op(&cur, raw).with_context(|| format!("op {}", i + 1))?;
+                let next = edit::apply(&cur, &op, &lookup).with_context(|| format!("op {} ({})", i + 1, edit::describe(&op)))?;
+                labels.push(edit::describe(&op));
                 cur = Arc::new(next);
             }
         }
@@ -164,7 +166,7 @@ mod tests {
         let (mut st, id) = store_with(1000); // 4000 bytes per snapshot
         st.sessions.get_mut(&id).unwrap().max_bytes = 10_000; // room for 2 snapshots
         for _ in 0..5 {
-            st.edit(&id, &[EditOp::Gain { start: None, end: None, db: -1.0 }]).unwrap();
+            st.edit(&id, &[serde_json::json!({"op":"gain","db":-1.0})]).unwrap();
         }
         let s = st.get(&id).unwrap();
         assert_eq!(s.history().len(), 2);
@@ -178,7 +180,7 @@ mod tests {
     fn single_snapshot_larger_than_cap_still_undoable() {
         let (mut st, id) = store_with(1000);
         st.sessions.get_mut(&id).unwrap().max_bytes = 1;
-        st.edit(&id, &[EditOp::Gain { start: None, end: None, db: -1.0 }]).unwrap();
+        st.edit(&id, &[serde_json::json!({"op":"gain","db":-1.0})]).unwrap();
         assert!(st.get(&id).unwrap().can_undo());
     }
 }

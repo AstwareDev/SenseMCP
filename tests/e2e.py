@@ -50,5 +50,22 @@ call("export_data", {"id": "s1", "path": os.path.abspath("out_test.json"), "fps"
 call("open", {"path": os.path.abspath("out_test.wav")})
 call("edit", {"id": "s1", "ops": [{"op": "trim", "start": 5, "end": 99}]})  # must be an error now (past end)
 call("edit", {"id": "s1", "ops": [{"op": "trim", "start": 5, "end": 6}]})
+call("edit", {"id": "s2", "ops": [{"op": "trim", "start": "onset:0", "end": "snap:5.9"}]})  # time specs
+tl = rpc("tools/list", {})["result"]["tools"]
+sch = json.dumps([t for t in tl if t["name"] == "edit"][0]["inputSchema"])
+print("== edit schema allows string times:", '["number","string"]' in sch.replace(" ", "") or '"string"' in sch)
+call("edit", {"id": "s1", "ops": [{"op": "duck", "other": "s2", "depth_db": 9, "at": "0.5"}]})  # sidechain duck
+call("cue_sheet", {"id": "s2", "fps": 30})
+call("analyze", {"id": "s2", "include": ["tracks", "tempo"], "max_items": 3, "tempo_min": 50, "tempo_max": 90})
+call("edit", {"id": "s1", "ops": [{"op": "filter", "kind": "peak", "freq": 1000, "q": 1.5, "gain_db": 4}]})
+call("edit", {"id": "s1", "ops": [{"op": "compressor", "threshold_db": -20, "ratio": 3}, {"op": "gate", "threshold_db": -60}, {"op": "limiter"}]})
+call("edit", {"id": "s2", "ops": [{"op": "resample", "rate": 48000}]})
+call("edit", {"id": "s2", "ops": [{"op": "noise_reduce", "noise_start": 0, "noise_end": 0.5}]})
+call("export", {"id": "s1", "path": os.path.abspath("out_test.mp3")})  # needs ffmpeg: clear error if absent
+open("out_test.xyz", "wb").write(b"not audio")
+call("open", {"path": os.path.abspath("out_test.xyz")})  # unknown format: native fails, ffmpeg fallback reports clearly
+call("info", {})  # list mode carries the per-process session note
+call("edit", {"id": "s2", "ops": [{"op": "time_stretch", "factor": 1.2}, {"op": "pitch_shift", "semitones": 3}]})
+call("export", {"id": "s2", "path": os.path.abspath("out_test.flac"), "bits": 16, "overwrite": True})
 call("view", {"id": "nope"})
 p.stdin.close()

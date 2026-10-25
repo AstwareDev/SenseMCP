@@ -23,7 +23,12 @@ const INSTRUCTIONS: &str = "SenseMCP lets you see and edit sound. You cannot hea
 Typical loop: open -> view + analyze -> edit -> view again to verify -> export. All times are seconds; \
 pass `fps` to get video frame numbers alongside times. For motion graphics use `export_data` to write \
 per-frame audio-reactive curves (level/low/mid/high, 0..1) and beat/onset markers. \
-Edits are non-destructive until `export`; use `history` to undo/redo.";
+Or use `cue_sheet` for one compact text score (tempo, sections, kick/snare/hat frames, energy curves) \
+that is cheap to read and plan from. Edits are non-destructive until `export`; use `history` to undo/redo. \
+Sessions live only inside this server process: a different chat or client has its own server with its own \
+sessions, so a sound opened elsewhere is not visible here (just `open` the file again).";
+
+const SESSION_NOTE: &str = "Sessions live only in this server process; another chat/client has its own. Re-open the file there.";
 
 #[derive(Clone)]
 struct Sense {
@@ -135,7 +140,7 @@ struct ViewArgs {
 #[derive(Deserialize, schemars::JsonSchema)]
 struct AnalyzeArgs {
     id: String,
-    /// Any of: "loudness", "silence", "onsets", "tempo". Default: all.
+    /// Any of: "loudness", "silence", "onsets", "tempo", "loops" (seamless loop candidates) and "tracks" (kick / snare / hat onset tracks in one go). Neither is in the default set. Default: loudness, silence, onsets, tempo.
     include: Option<Vec<String>>,
     start: Option<f64>,
     end: Option<f64>,
@@ -149,17 +154,25 @@ struct AnalyzeArgs {
     min_onset_gap: Option<f64>,
     /// Video frame rate; if set, results also carry frame numbers.
     fps: Option<f64>,
-    /// Which frequencies onsets and tempo listen to: "full" (default), "bass" (30-200 Hz, kicks/808s) or "high" (4 kHz+, hats). Run bass and full separately to get kick and hat tracks.
+    /// Which frequencies onsets and tempo listen to: "full" (default), "bass" (30-200 Hz, kicks/808s), "mid" (200 Hz-4 kHz, snares/claps/vocals) or "high" (4 kHz+, hats). Use include "tracks" to get kick/snare/hat at once.
     band: Option<String>,
     /// Cap list lengths in the output (default 200).
     max_items: Option<usize>,
+    /// For include "loops": shortest / longest loop in seconds (default 2 / 30) and how many to return (default 5).
+    loop_min: Option<f64>,
+    loop_max: Option<f64>,
+    max_loops: Option<usize>,
+    /// For include "tempo": only consider tempos in [tempo_min, tempo_max] BPM (default 60-200). Use it to force half/double time, e.g. 50-100 vs 100-200.
+    tempo_min: Option<f64>,
+    tempo_max: Option<f64>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct EditArgs {
     id: String,
     /// Operations applied in order, atomically (if one fails nothing changes).
-    ops: Vec<EditOp>,
+    #[schemars(with = "Vec<EditOp>")]
+    ops: Vec<Value>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -172,10 +185,12 @@ struct HistoryArgs {
 #[derive(Deserialize, schemars::JsonSchema)]
 struct ExportArgs {
     id: String,
-    /// Output .wav path.
+    /// Output path: .wav or .flac (both built in), or .mp3 / .opus (needs ffmpeg on PATH or SENSEMCP_FFMPEG).
     path: String,
-    /// 16, 24 (PCM) or 32 (float). Default 24.
+    /// WAV: 16, 24 (PCM) or 32 (float); FLAC: 16 or 24. Default 24.
     bits: Option<u16>,
+    /// MP3/Opus only: bitrate in kbit/s (default 192 for mp3, 128 for opus).
+    bitrate_kbps: Option<u32>,
     /// Allow replacing an existing file (default false).
     overwrite: Option<bool>,
 }
@@ -194,13 +209,30 @@ struct ExportDataArgs {
     overwrite: Option<bool>,
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+struct CueArgs {
+    id: String,
+    /// Video frame rate the frame numbers refer to, e.g. 24, 30, 60.
+    fps: f64,
+    /// Seconds between samples of the energy curves (default: length/200, between 0.25 and 2; smaller = more detail, more tokens).
+    step: Option<f64>,
+    /// Max entries per event list (default 150).
+    max_events: Option<usize>,
+    /// Only describe this part of the sound (seconds; times and frames still refer to the whole sound). Zoom in to get detail cheaply.
+    start: Option<f64>,
+    end: Option<f64>,
+    /// Also write all markers (beats, kick/hit/hat hits, section starts) to this .csv with timecode.
+    markers_csv: Option<String>,
+    overwrite: Option<bool>,
+}
+
 #[tool_router]
 impl Sense {
     fn new(store: Arc<Mutex<Store>>) -> Self {
         Self { store, tool_router: Self::tool_router() }
     }
 
-    #[tool(description = "Open an audio file and return a session id plus basic info.")]
+    #[tool(description = "Open an audio file and return a session id plus basic info. Common formats (wav, mp3, flac, ogg, aac/m4a, ...) decode natively; anything else is converted by ffmpeg if it is installed.")]
     fn open(&self, Parameters(a): Parameters<OpenArgs>) -> Result<CallToolResult, String> {
         let mut st = self.store.lock().unwrap();
         let id = st.open(&a.path).map_err(|e| format!("{e:#}"))?;
@@ -222,7 +254,7 @@ impl Sense {
         Ok(CallToolResult::success(vec![text(&info_json(&id, &name, &cur))]))
     }
 
-    #[tool(description = "Info for one session, or a list of all open sessions when id is omitted.")]
+    #[tool(description = "Info for one session, or all open sessions in THIS server process when id is omitted (sessions are not shared with other chats/clients, which run their own server).")]
     fn info(&self, Parameters(a): Parameters<IdArg>) -> Result<CallToolResult, String> {
         let st = self.store.lock().unwrap();
         let v = match a.id {
@@ -230,7 +262,10 @@ impl Sense {
                 let s = st.get(&id).map_err(|e| e.to_string())?;
                 info_json(&id, &s.name, &s.current())
             }
-            None => Value::Array(st.list().iter().map(|(id, s)| info_json(id, &s.name, &s.current())).collect()),
+            None => json!({
+                "sessions": st.list().iter().map(|(id, s)| info_json(id, &s.name, &s.current())).collect::<Vec<_>>(),
+                "note": SESSION_NOTE,
+            }),
         };
         Ok(CallToolResult::success(vec![text(&v)]))
     }
@@ -299,7 +334,7 @@ impl Sense {
     }
 
     #[tool(
-        description = "Measure the sound: loudness (peak, RMS, LUFS, true peak, clipping, DC), silent regions, onsets (hits/transients) and tempo/beat grid. Give fps to also get video frame numbers."
+        description = "Measure the sound: loudness (peak, RMS, LUFS, true peak, clipping, DC), silent regions, onsets (hits/transients), tempo/beat grid, and (include loops) seamless loop candidates, (include tracks) kick/snare/hat tracks. Give fps to also get video frame numbers."
     )]
     fn analyze(&self, Parameters(a): Parameters<AnalyzeArgs>) -> Result<CallToolResult, String> {
         let full = self.store.lock().unwrap().get(&a.id).map_err(|e| e.to_string())?.current();
@@ -326,7 +361,7 @@ impl Sense {
         if want("onsets") || want("tempo") {
             let band = match a.band.as_deref() {
                 None => analysis::Band::Full,
-                Some(b) => analysis::Band::parse(b).ok_or("band must be full, bass or high")?,
+                Some(b) => analysis::Band::parse(b).ok_or("band must be full, bass, mid or high")?,
             };
             let (ons, flux, hop) = analysis::onsets(&audio, band, a.sensitivity.unwrap_or(0.5), a.min_onset_gap.unwrap_or(0.05));
             if want("onsets") {
@@ -338,22 +373,69 @@ impl Sense {
                 out["onsets"] = json!({"band": a.band.as_deref().unwrap_or("full"), "count": ons.len(), "list": list, "accuracy": "about +/-10 ms; confirm with view + markers"});
             }
             if want("tempo") {
-                out["tempo"] = match analysis::tempo(&flux, hop, audio.rate, audio.duration(), cap) {
+                let range = (a.tempo_min.unwrap_or(60.0), a.tempo_max.unwrap_or(200.0));
+                if !(range.0 > 20.0 && range.1 > range.0) {
+                    return Err("tempo_min must be > 20 and tempo_max > tempo_min".into());
+                }
+                let segments: Vec<Value> = if audio.duration() >= 30.0 {
+                    analysis::tempo_map(&flux, hop, audio.rate, audio.duration(), 20.0, range)
+                        .iter()
+                        .map(|s| json!({"start": r3(s.start + start), "end": r3(s.end + start), "bpm": r1(s.bpm), "confidence": (s.confidence * 100.0).round() / 100.0}))
+                        .collect()
+                } else {
+                    vec![]
+                };
+                out["tempo"] = match analysis::tempo_in(&flux, hop, audio.rate, audio.duration(), cap, range) {
                     Some(t) => json!({
                         "bpm": r1(t.bpm), "confidence": (t.confidence * 100.0).round() / 100.0,
+                        "alternatives": t.alternatives.iter().map(|x| json!({"bpm": r1(x.bpm), "relative_strength": (x.relative_strength * 100.0).round() / 100.0})).collect::<Vec<_>>(),
+                        "segments_20s_windows": segments,
                         "first_beat": r3(t.first_beat + start),
                         "beats": t.beats.iter().map(|b| json!({"time": r3(b + start), "frame": frame_of(b + start, fps)})).collect::<Vec<_>>(),
-                        "note": "estimate; low confidence means no clear steady pulse",
+                        "note": "estimate; low confidence means no clear steady pulse. alternatives = half/double time (relative_strength near 1 = equally plausible; force one with tempo_min/tempo_max). segments with different bpm = tempo change (half/double time folded together).",
                     }),
                     None => json!("not enough rhythmic material (need >= ~4 s)"),
                 };
             }
         }
+        if want("tracks") {
+            let sens = a.sensitivity.unwrap_or(0.5);
+            let get = |band, gap| analysis::onsets(&audio, band, sens, gap).0;
+            let (kick, mid, hat) = (get(analysis::Band::Bass, 0.1), get(analysis::Band::Mid, 0.05), get(analysis::Band::High, 0.05));
+            let snare = analysis::snare_candidates(&mid, &kick);
+            let fmt = |v: &[analysis::Onset]| -> Value {
+                let list: Vec<Value> = v.iter().take(cap).map(|o| json!({"time": r3(o.time + start), "frame": frame_of(o.time + start, fps), "strength": (o.strength * 100.0).round() / 100.0})).collect();
+                json!({"count": v.len(), "list": list})
+            };
+            out["tracks"] = json!({"kick": fmt(&kick), "snare": fmt(&snare), "hat": fmt(&hat),
+                "note": "band-based approximation: kick = 30-200 Hz, snare = 200 Hz-4 kHz minus hits that coincide with a stronger kick, hat = 4 kHz+. Check with view + markers."});
+        }
+        if want("loops") {
+            let (lmin, lmax) = (a.loop_min.unwrap_or(2.0), a.loop_max.unwrap_or(30.0));
+            if lmin <= 0.0 || lmax < lmin {
+                return Err("loop_min must be > 0 and loop_max >= loop_min".into());
+            }
+            let period = {
+                let (_, flux, hop) = analysis::onsets(&audio, analysis::Band::Full, 0.5, 0.05);
+                analysis::tempo(&flux, hop, audio.rate, audio.duration(), 4).filter(|t| t.confidence > 0.3).map(|t| 60.0 / t.bpm)
+            };
+            let found = sense_core::loops::find_loops(&audio, lmin, lmax, a.max_loops.unwrap_or(5), period);
+            let list: Vec<Value> = found
+                .iter()
+                .map(|l| {
+                    json!({"start": r3(l.start + start), "end": r3(l.end + start), "length": r3(l.length), "score": (l.score * 100.0).round() / 100.0,
+                           "beats": l.beats.map(|b| (b * 10.0).round() / 10.0),
+                           "start_frame": frame_of(l.start + start, fps), "end_frame": frame_of(l.end + start, fps)})
+                })
+                .collect();
+            out["loops"] = json!({"count": list.len(), "list": list,
+                "how_to_use": "edit trim start..end, then loop_crossfade (e.g. 0.05-0.2 s) for a click-free loop; check with view. Score ~1 = joins look alike; judged by spectra, not by ear."});
+        }
         Ok(CallToolResult::success(vec![text(&out)]))
     }
 
     #[tool(
-        description = "Edit the sound with an ordered list of ops (trim, cut, insert_silence, mute, gain, fade_in, fade_out, ramp, normalize_peak, normalize_lufs, reverse, mix, append, tone, to_mono, remove_dc). Non-destructive: undo via `history`. Times outside 0..duration are an error (no silent clamping). Re-run `view` afterwards to verify."
+        description = "Edit the sound with an ordered list of ops (trim, cut, insert_silence, mute, gain, fade_in, fade_out, loop_crossfade, duck, filter, limiter, compressor, gate, resample, noise_reduce, time_stretch, pitch_shift, ramp, normalize_peak, normalize_lufs, reverse, mix, append, tone, to_mono, remove_dc). Non-destructive: undo via `history`. Times outside 0..duration are an error (no silent clamping). Any start/end/at may be a time spec string resolved on the current state: 'beat:8' (8th beat, 0-based, 'beat:8.5' ok), 'onset:3' or 'onset:bass:3', 'snap:12.3' (nearest beat/onset; 'snap:beat:T'/'snap:onset:T'); indexes match `analyze` lists, so check tempo confidence first. Re-run `view` afterwards to verify."
     )]
     fn edit(&self, Parameters(a): Parameters<EditArgs>) -> Result<CallToolResult, String> {
         let mut st = self.store.lock().unwrap();
@@ -383,18 +465,27 @@ impl Sense {
         }))]))
     }
 
-    #[tool(description = "Write the current state to a .wav file. Refuses to overwrite unless overwrite=true.")]
+    #[tool(
+        description = "Write the current state to .wav (16/24/32f) or lossless .flac (16/24), both built in, or to .mp3 / .opus (needs ffmpeg installed; bitrate_kbps). Refuses to overwrite unless overwrite=true."
+    )]
     fn export(&self, Parameters(a): Parameters<ExportArgs>) -> Result<CallToolResult, String> {
         let p = Path::new(&a.path);
-        if !a.path.to_lowercase().ends_with(".wav") {
-            return Err("only .wav export is supported right now".into());
+        let codec = sense_core::encode::Codec::from_path(&a.path);
+        let flac = a.path.to_lowercase().ends_with(".flac");
+        if codec.is_none() && !flac && !a.path.to_lowercase().ends_with(".wav") {
+            return Err("path must end in .wav, .flac, .mp3 or .opus".into());
         }
         if p.exists() && !a.overwrite.unwrap_or(false) {
             return Err(format!("{} exists; pass overwrite=true to replace it", a.path));
         }
         let audio = self.store.lock().unwrap().get(&a.id).map_err(|e| e.to_string())?.current();
-        audio.save_wav(p, a.bits.unwrap_or(24)).map_err(|e| format!("{e:#}"))?;
-        Ok(CallToolResult::success(vec![text(&json!({"written": a.path, "duration_s": r3(audio.duration())}))]))
+        match codec {
+            None if flac => sense_core::encode::export_flac(&audio, p, a.bits.unwrap_or(24)).map_err(|e| format!("{e:#}"))?,
+            None => audio.save_wav(p, a.bits.unwrap_or(24)).map_err(|e| format!("{e:#}"))?,
+            Some(c) => sense_core::encode::export(&audio, p, c, a.bitrate_kbps.unwrap_or(c.default_kbps())).map_err(|e| format!("{e:#}"))?,
+        }
+        let bytes = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        Ok(CallToolResult::success(vec![text(&json!({"written": a.path, "duration_s": r3(audio.duration()), "bytes": bytes}))]))
     }
 
     #[tool(
@@ -439,6 +530,41 @@ impl Sense {
         };
         std::fs::write(p, body).map_err(|e| format!("writing {}: {e}", a.path))?;
         Ok(CallToolResult::success(vec![text(&json!({"written": a.path, "frames": env.len(), "fps": a.fps}))]))
+    }
+
+    #[tool(
+        description = "Cheapest way to plan motion graphics from audio: ONE compact text score with tempo, sections (with energy 0-9), beat / kick / hit / hat event frames at your fps, and level/low/mid/high energy curves as digit strings (0-9 per step). Read it, then write the animation yourself. Optionally writes a markers CSV (time, frame, timecode, label). Use `export_data` for dense per-frame curves instead."
+    )]
+    fn cue_sheet(&self, Parameters(a): Parameters<CueArgs>) -> Result<CallToolResult, String> {
+        if !(a.fps > 0.0 && a.fps <= 240.0) {
+            return Err("fps must be between 0 and 240".into());
+        }
+        let (audio0, name) = {
+            let st = self.store.lock().unwrap();
+            let s = st.get(&a.id).map_err(|e| e.to_string())?;
+            (s.current(), s.name.clone())
+        };
+        let (t0, t1) = check_range(&audio0, a.start, a.end)?;
+        let audio = slice(&audio0, audio0.time_to_frame(t0), audio0.time_to_frame(t1));
+        let step = a.step.unwrap_or_else(|| ((t1 - t0) / 200.0).clamp(0.25, 2.0));
+        if !(0.02..=10.0).contains(&step) {
+            return Err("step must be between 0.02 and 10 seconds".into());
+        }
+        if let Some(path) = &a.markers_csv {
+            if !path.to_lowercase().ends_with(".csv") {
+                return Err("markers_csv must end in .csv".into());
+            }
+            if Path::new(path).exists() && !a.overwrite.unwrap_or(false) {
+                return Err(format!("{path} exists; pass overwrite=true to replace it"));
+            }
+        }
+        let sheet = sense_core::cue::cue_sheet(&audio, &name, a.fps, step, a.max_events.unwrap_or(150), t0);
+        let mut text_out = sheet.text;
+        if let Some(path) = &a.markers_csv {
+            std::fs::write(path, sense_core::cue::markers_csv(&sheet.markers, a.fps)).map_err(|e| format!("writing {path}: {e}"))?;
+            text_out += &format!("markers csv: {path} ({} rows)\n", sheet.markers.len());
+        }
+        Ok(CallToolResult::success(vec![ContentBlock::text(text_out)]))
     }
 
     #[tool(description = "Close a session and free its memory.")]

@@ -50,7 +50,28 @@ impl Audio {
         (0..self.frames()).map(|i| self.ch.iter().map(|c| c[i]).sum::<f32>() / n).collect()
     }
 
+    /// Open any audio file: decoded natively (symphonia) when possible, otherwise converted by an
+    /// optional `ffmpeg` (SENSEMCP_FFMPEG or PATH) as a fallback for rare formats/codecs.
     pub fn load(path: &Path) -> Result<Self> {
+        let bin = std::env::var("SENSEMCP_FFMPEG").unwrap_or_else(|_| "ffmpeg".into());
+        Self::load_with(path, &bin)
+    }
+
+    /// `load` with an explicit ffmpeg executable for the fallback.
+    pub fn load_with(path: &Path, ffmpeg: &str) -> Result<Self> {
+        match Self::load_native(path) {
+            Ok(a) => Ok(a),
+            Err(native) => {
+                if !path.exists() {
+                    return Err(native); // plain "no such file": ffmpeg cannot help
+                }
+                crate::encode::decode_with_ffmpeg(ffmpeg, path)
+                    .map_err(|f| native.context(format!("native decoder failed; ffmpeg fallback also failed: {f:#}")))
+            }
+        }
+    }
+
+    pub fn load_native(path: &Path) -> Result<Self> {
         let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
         let mss = MediaSourceStream::new(Box::new(file), Default::default());
         let mut hint = Hint::new();
@@ -132,7 +153,56 @@ impl Audio {
     }
 }
 
-/// Linear-interpolation resample of one channel (adequate for mixing; not for mastering).
+/// High-quality (FFT, band-limited) resample of one channel with `rubato`; falls back to
+/// linear interpolation if the converter cannot be built. Output length = len * to / from.
+pub fn resample(x: &[f32], from: u32, to: u32) -> Vec<f32> {
+    use rubato::audioadapter_buffers::direct::SequentialSliceOfVecs;
+    use rubato::{Fft, FixedSync, Resampler};
+    if from == to || x.is_empty() {
+        return x.to_vec();
+    }
+    let run = || -> Option<Vec<f32>> {
+        let mut r = Fft::<f32>::new(from as usize, to as usize, 1024, 1, FixedSync::Input).ok()?;
+        let data = vec![x.to_vec()];
+        let input = SequentialSliceOfVecs::new(&data, 1, x.len()).ok()?;
+        let out = r.process_all(&input, x.len(), None).ok()?;
+        let mut v = out.take_data();
+        v.resize((x.len() as f64 * to as f64 / from as f64).round() as usize, 0.0); // exact length
+        Some(v)
+    };
+    run().unwrap_or_else(|| resample_linear(x, from, to))
+}
+
+/// Resample one channel by an arbitrary ratio (output length = len * ratio) with a sinc interpolator.
+/// Used for pitch shifting; for plain rate conversion prefer `resample`.
+pub fn resample_ratio(x: &[f32], ratio: f64) -> Vec<f32> {
+    use rubato::audioadapter_buffers::direct::SequentialSliceOfVecs;
+    use rubato::{Async, FixedAsync, Resampler, SincInterpolationParameters, SincInterpolationType, WindowFunction};
+    if (ratio - 1.0).abs() < 1e-12 || x.is_empty() {
+        return x.to_vec();
+    }
+    let run = || -> Option<Vec<f32>> {
+        let params = SincInterpolationParameters {
+            sinc_len: 128,
+            f_cutoff: None,
+            oversampling_factor: 128,
+            interpolation: SincInterpolationType::Cubic,
+            window: WindowFunction::BlackmanHarris2,
+        };
+        let mut r = Async::<f32>::new_sinc(ratio, 1.1, &params, 1024, 1, FixedAsync::Input).ok()?;
+        let data = vec![x.to_vec()];
+        let input = SequentialSliceOfVecs::new(&data, 1, x.len()).ok()?;
+        let mut v = r.process_all(&input, x.len(), None).ok()?.take_data();
+        v.resize((x.len() as f64 * ratio).round() as usize, 0.0);
+        Some(v)
+    };
+    run().unwrap_or_else(|| {
+        let n = (x.len() as f64 * ratio).round() as usize;
+        (0..n).map(|i| { let p = i as f64 / ratio; let i0 = p.floor() as usize; let f = (p - i0 as f64) as f32; let a = x[i0.min(x.len() - 1)]; let b = x[(i0 + 1).min(x.len() - 1)]; a + (b - a) * f }).collect()
+    })
+}
+
+/// Linear-interpolation resample of one channel (fallback; aliasing and dulling at big ratio changes).
 pub fn resample_linear(x: &[f32], from: u32, to: u32) -> Vec<f32> {
     if from == to || x.is_empty() {
         return x.to_vec();

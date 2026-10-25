@@ -1,6 +1,12 @@
 pub mod analysis;
 pub mod audio;
+pub mod cue;
+pub mod denoise;
 pub mod edit;
+pub mod encode;
+pub mod loops;
 pub mod render;
 pub mod session;
 pub mod stft;
+pub mod stretch;
+pub mod timespec;

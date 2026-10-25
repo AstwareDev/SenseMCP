@@ -113,6 +113,8 @@ pub enum Band {
     Full,
     /// 30-200 Hz: kicks and 808s, which the full-spectrum curve under-weights.
     Bass,
+    /// 200 Hz - 4 kHz: snares, claps, vocals, most melodic attacks.
+    Mid,
     /// 4 kHz and up: hats, clicks, sibilance.
     High,
 }
@@ -122,6 +124,7 @@ impl Band {
         match s {
             "full" => Some(Band::Full),
             "bass" => Some(Band::Bass),
+            "mid" => Some(Band::Mid),
             "high" => Some(Band::High),
             _ => None,
         }
@@ -133,6 +136,7 @@ impl Band {
         match self {
             Band::Full => (1024, 0.0, nyq),
             Band::Bass => (2048, 30.0, 200.0),
+            Band::Mid => (1024, 200.0, 4000.0),
             Band::High => (1024, 4000.0, nyq),
         }
     }
@@ -248,15 +252,30 @@ fn rising(x: &[f32], rate: u32, t: f64, ratio: f32) -> bool {
 }
 
 #[derive(Serialize, Debug)]
+pub struct TempoAlt {
+    pub bpm: f64,
+    /// Pulse strength at this tempo relative to the chosen one (1 = as strong); near 1 means the
+    /// half/double-time reading is just as plausible.
+    pub relative_strength: f64,
+}
+
+#[derive(Serialize, Debug)]
 pub struct Tempo {
     pub bpm: f64,
     pub confidence: f64,
     pub first_beat: f64,
     pub beats: Vec<f64>,
+    /// Half-time and double-time readings of the same pulse.
+    pub alternatives: Vec<TempoAlt>,
 }
 
 /// Estimate tempo (60-200 BPM) from the onset envelope. Treat as a hint, not ground truth.
 pub fn tempo(flux: &[f32], hop: usize, rate: u32, duration: f64, max_beats: usize) -> Option<Tempo> {
+    tempo_in(flux, hop, rate, duration, max_beats, (60.0, 200.0))
+}
+
+/// Like `tempo`, but only considers tempos inside `range` (BPM): use it to force half/double time.
+pub fn tempo_in(flux: &[f32], hop: usize, rate: u32, duration: f64, max_beats: usize, range: (f64, f64)) -> Option<Tempo> {
     let fr = rate as f64 / hop as f64;
     if flux.len() < (fr * 4.0) as usize {
         return None;
@@ -268,7 +287,7 @@ pub fn tempo(flux: &[f32], hop: usize, rate: u32, duration: f64, max_beats: usiz
     if ac0 <= 0.0 {
         return None;
     }
-    let (lmin, lmax) = ((fr * 60.0 / 200.0) as usize, (fr * 60.0 / 60.0) as usize);
+    let (lmin, lmax) = ((fr * 60.0 / range.1.max(20.0)) as usize, (fr * 60.0 / range.0.max(20.0)) as usize);
     let lmax = lmax.min(x.len() - 2);
     let mut best = (0usize, f64::MIN);
     let mut vals = vec![0f64; lmax + 2];
@@ -306,7 +325,68 @@ pub fn tempo(flux: &[f32], hop: usize, rate: u32, duration: f64, max_beats: usiz
     let period = 60.0 / bpm;
     let beats: Vec<f64> =
         (0..).map(|k| first + k as f64 * period).take_while(|t| *t <= duration).take(max_beats).collect();
-    Some(Tempo { bpm, confidence: (best.1 / ac0).clamp(0.0, 1.0), first_beat: first, beats })
+    let base = ac(lag).max(1e-12);
+    let alternatives = [0.5, 2.0]
+        .iter()
+        .filter_map(|m| {
+            let l = (lagf / m).round() as usize; // half time = longer lag
+            (l >= 2 && l < x.len() - 1).then(|| TempoAlt { bpm: bpm * m, relative_strength: (ac(l) / base).clamp(0.0, 2.0) })
+        })
+        .collect();
+    Some(Tempo { bpm, confidence: (best.1 / ac0).clamp(0.0, 1.0), first_beat: first, beats, alternatives })
+}
+
+#[derive(Serialize, Debug)]
+pub struct TempoSegment {
+    pub start: f64,
+    pub end: f64,
+    pub bpm: f64,
+    pub confidence: f64,
+}
+
+/// Tempo over time: tempo in `window`-second windows every `window / 2`, consecutive windows with a
+/// similar tempo (within 4 %, half/double time folded together) merged into segments. One segment
+/// means a steady tempo; several mean tempo changes.
+pub fn tempo_map(flux: &[f32], hop: usize, rate: u32, duration: f64, window: f64, range: (f64, f64)) -> Vec<TempoSegment> {
+    let fr = rate as f64 / hop as f64;
+    let (w, step) = ((window * fr) as usize, ((window / 2.0) * fr).max(1.0) as usize);
+    if flux.len() < w || w < (fr * 4.0) as usize {
+        return vec![];
+    }
+    let mut wins: Vec<(f64, f64, f64, f64)> = Vec::new(); // start, end, bpm, conf
+    let mut i = 0;
+    while i + w <= flux.len() {
+        if let Some(t) = tempo_in(&flux[i..i + w], hop, rate, window, 0, range) {
+            wins.push((i as f64 / fr, (i + w) as f64 / fr, t.bpm, t.confidence));
+        }
+        i += step;
+    }
+    let same = |a: f64, b: f64| {
+        let r = a / b;
+        [0.5, 1.0, 2.0].iter().any(|m| (r / m - 1.0).abs() < 0.04)
+    };
+    let mut segs: Vec<(f64, f64, Vec<f64>, Vec<f64>)> = Vec::new();
+    for (s, e, bpm, c) in wins {
+        match segs.last_mut() {
+            Some(l) if same(l.2.iter().sum::<f64>() / l.2.len() as f64, bpm) => {
+                l.1 = e;
+                l.2.push(bpm);
+                l.3.push(c);
+            }
+            _ => segs.push((s, e, vec![bpm], vec![c])),
+        }
+    }
+    let n = segs.len();
+    segs.into_iter()
+        .enumerate()
+        .map(|(k, (s, e, b, c))| TempoSegment {
+            // windows overlap by half: put each boundary midway between the two windows' centres
+            start: if k == 0 { 0.0 } else { s + window / 4.0 },
+            end: if k + 1 == n { duration } else { e - window / 4.0 },
+            bpm: b.iter().sum::<f64>() / b.len() as f64,
+            confidence: c.iter().sum::<f64>() / c.len() as f64,
+        })
+        .collect()
 }
 
 #[derive(Serialize, Debug)]
@@ -372,4 +452,13 @@ pub fn envelope(a: &Audio, fps: f64, release_ms: f64) -> Vec<EnvelopeFrame> {
         }
     }
     out
+}
+
+/// Mid-band onsets with kick bleed removed: drop a mid onset when a bass onset lands within 30 ms and is at
+/// least as strong (a kick's body also shows up above 200 Hz). Approximation of a snare track.
+pub fn snare_candidates(mid: &[Onset], bass: &[Onset]) -> Vec<Onset> {
+    mid.iter()
+        .filter(|m| !bass.iter().any(|b| (b.time - m.time).abs() < 0.03 && b.strength >= m.strength))
+        .cloned()
+        .collect()
 }
