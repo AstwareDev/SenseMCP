@@ -24,8 +24,8 @@ Rules: one item per loop iteration, in order, unless a decision is blocked on th
 
 ## D. I/O
 - [x] D1. FLAC export. (Decided: flacenc, see CLAUDE.md Decisions.)
-- [x] D2. MP3 and Opus export. (Decision: licensing/bundling of LAME/libopus vs. optional ffmpeg shell-out.) (built + stub-tested; NOT verified with a real ffmpeg: none installed here)
-- [x] D3. Optional `ffmpeg` fallback for rare input formats. (built + stub-tested; NOT verified with a real ffmpeg: none installed here)
+- [x] D2. MP3 and Opus export. (Decision: licensing/bundling of LAME/libopus vs. optional ffmpeg shell-out.) (verified 2026-10-26 with a real ffmpeg 2026-10-22 essentials build)
+- [x] D3. Optional `ffmpeg` fallback for rare input formats. (verified 2026-10-26 with a real ffmpeg 2026-10-22 essentials build)
 
 ## E. Multi-process
 - [x] E1. Claude Desktop starts one server per client; sessions are per-process. Decide and implement: forward to a first/shared instance, or document the limitation in tool instructions. (Decided: document the limitation, see CLAUDE.md Decisions.)

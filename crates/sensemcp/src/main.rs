@@ -221,7 +221,7 @@ struct CueArgs {
     /// Only describe this part of the sound (seconds; times and frames still refer to the whole sound). Zoom in to get detail cheaply.
     start: Option<f64>,
     end: Option<f64>,
-    /// Also write all markers (beats, kick/hit/hat hits, section starts) to this .csv with timecode.
+    /// Also write all markers (beats, kick/snare/hat hits, section starts) to this .csv with timecode.
     markers_csv: Option<String>,
     overwrite: Option<bool>,
 }
@@ -533,7 +533,7 @@ impl Sense {
     }
 
     #[tool(
-        description = "Cheapest way to plan motion graphics from audio: ONE compact text score with tempo, sections (with energy 0-9), beat / kick / hit / hat event frames at your fps, and level/low/mid/high energy curves as digit strings (0-9 per step). Read it, then write the animation yourself. Optionally writes a markers CSV (time, frame, timecode, label). Use `export_data` for dense per-frame curves instead."
+        description = "Cheapest way to plan motion graphics from audio: ONE compact text score with tempo, sections (with energy 0-9), beat grid plus kick / snare / hat event frames at your fps, and level/low/mid/high energy curves as digit strings (0-9 per step). Read it, then write the animation yourself. Optionally writes a markers CSV (time, frame, timecode, label). Use `export_data` for dense per-frame curves instead."
     )]
     fn cue_sheet(&self, Parameters(a): Parameters<CueArgs>) -> Result<CallToolResult, String> {
         if !(a.fps > 0.0 && a.fps <= 240.0) {

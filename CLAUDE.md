@@ -22,7 +22,7 @@ crates/sense-core/        library, no MCP dependency
                           ramp, normalize_peak/lufs, reverse, mix, append(crossfade), loop_crossfade, duck, filter, limiter, compressor, gate, resample, noise_reduce, time_stretch, pitch_shift, tone, to_mono, remove_dc
   render.rs               waveform + spectrogram -> PNG; 3x5 bitmap font (no font dep); shared plot area so
                           stacked views align in time
-  cue.rs                  cue sheet text score (tempo/beat grid, sections, kick/hit/hat frames, digit energy curves) + markers CSV with timecode
+  cue.rs                  cue sheet text score (tempo/beat grid, sections, kick/snare/hat frames, digit energy curves) + markers CSV with timecode
   denoise.rs              spectral-subtraction noise reduction (STFT 2048, hop 512, 3x over-subtraction, gain smoothing)
   encode.rs               mp3/opus export through optional ffmpeg (SENSEMCP_FFMPEG or PATH); temp output then rename
   stretch.rs              WSOLA time-stretch (all channels share segment positions) + pitch_shift (stretch then sinc resample_ratio)
@@ -49,7 +49,7 @@ README.md                 user-facing summary
 - Dynamics ops (C2, done): `limiter {ceiling_db=-1, lookahead=0.005, release=0.08}` (look-ahead, channels linked; guarantees SAMPLE peak <= ceiling, not true peak: real track ended at true peak +0.09 dBTP), `compressor {threshold_db=-18, ratio=4, attack=0.01, release=0.1, knee_db=6, makeup_db=0}` (peak detector with 10 ms fall, soft knee), `gate {threshold_db=-50, floor_db=-80, attack=0.002, hold=0.05, release=0.1}`. Tested on synthetic tones (ceiling held and recovered, -9 dB at 12 dB over 4:1, quiet part gated >30 dB). Real clipped track: limiter -1 dB took peak +4.5 -> -1.0 dBFS, clipped samples 1,037,718 -> 0, LUFS -4.2 -> -6.3; waveform view confirmed, but that is ~5.5 dB of gain reduction so it will likely sound squashed: **not judged by ear**. For inter-sample safety use a ceiling of about -2 dB.
 - `edit` op `resample {rate}` (C3, done; 8000-384000 Hz) changes the session sample rate; `export` then writes that rate. Tests: 1 kHz 44.1->48 kHz max error < 2e-3 (5x better than linear), 15 kHz tone vanishes when downsampled to 22.05 kHz (linear aliases). Real track 44.1->48 kHz: 0.6 s, duration identical, LUFS -4.221 -> -4.225. Not judged by ear.
 - `edit` op `noise_reduce {noise_start?, noise_end?, reduction_db=12, strength=1}` (C5, done): learns steady noise from a noise-only stretch (or the quietest 0.5 s if omitted) and spectrally subtracts it. Synthetic test (440 Hz tone + white hiss): noise-only part down > 9 dB, tone level within 1.5 dB, residual vs clean tone down > 40 %. On the real (clean, clipped) track auto mode found silence and changed nothing (1.8 s). Only works on stationary noise; **real noisy recordings and musical-noise artefacts not judged by ear**.
-- `open` (D3, done): symphonia first; if that fails on an existing file, `Audio::load_with` converts via ffmpeg to a temp 32f WAV (`encode::decode_with_ffmpeg`) and loads that; errors carry both failures. Stub-tested only (no real ffmpeg here).
+- `open` (D3, done): symphonia first; if that fails on an existing file, `Audio::load_with` converts via ffmpeg to a temp 32f WAV (`encode::decode_with_ffmpeg`) and loads that; errors carry both failures. Verified with a real ffmpeg on a .wma file.
 - `edit` ops `time_stretch {factor 0.5-2 | to_duration, start?, end?}` and `pitch_shift {semitones -12..12}` (C4, done, WSOLA ~46 ms frames, +/-12 ms search). Tests: duration exact, pitch within 1-1.5 % for sines at 0.7-2x and -12..+12 st, drum hits land within 30 ms of the stretched grid, stereo stays identical. Real track (40 s): x1.25 stretch 0.57 s, pulse scaled exactly (forced tempo range gave 81.4 BPM = 101.9/1.25; unforced analyze got confused at 108.9, conf 0.24); pitch -2 st kept duration and tempo. Region stretch has no crossfade at its joins. **Quality (smearing, artefacts) not judged by ear**.
 - `export` .flac (D1, done) via pure-Rust `flacenc` 0.5 (Apache-2.0): 16 or 24 bit, round-trip verified sample-exact through symphonia. Two workarounds in `encode::export_flac`: (1) STREAMINFO min block size is patched to the max (flacenc writes the short last block there, symphonia then rejects the file); (2) if flacenc's output is bigger than raw PCM (it expands loud 24-bit material because Rice params cap at 14) the file is re-encoded with verbatim subframes. Real track (4:42, limited): 16-bit 33.8 MB vs 49.7 MB raw; 24-bit 74.0 MB (~raw, no gain on this loud track). No ffmpeg needed.
 - Outputs are compact JSON with floats rounded to 3 decimals.
@@ -59,7 +59,7 @@ README.md                 user-facing summary
 - **Claude Desktop launches one `sensemcp.exe` per client (chat, Code sessions, ...) at app start and keeps it running.** Tool changes only take effect after fully quitting the app (tray icon -> Quit, not just closing the window) and reopening.
 - **Rebuild gotcha:** a running exe is locked, so `cargo build --release` fails with "Access is denied (os error 5)". Fix without quitting the app: rename the running file, then build:
   `cd target/release && mv sensemcp.exe sensemcp.oldN.exe && cd ../.. && cargo build --release`
-  (Windows allows renaming a running exe.) Delete the `.old*.exe` files after the next app restart. Currently present: `sensemcp.old20.exe`.
+  (Windows allows renaming a running exe.) Delete the `.old*.exe` files after the next app restart. Currently present: `sensemcp.old21.exe`.
 - For testing a build without touching the deployed exe: `cargo build --release --target-dir target-test`, then run the Python test scripts against it. Delete `target-test` afterwards.
 
 ## Tray icon
@@ -67,8 +67,9 @@ Windows only (`#[cfg(windows)]`). The MCP server runs on a background thread; th
 - Because the app starts several server processes, only the **first** gets the icon: it claims `127.0.0.1:47213` as an "I'm first" marker; later instances just serve. Port frees automatically on exit.
 - E1 (done by documenting): server instructions and `info` (list mode now returns `{sessions:[...], note}`) tell Claude that sessions are per process. Caveat: each process has its **own** session store, so a sound opened in one client is invisible to another, and the tooltip count is only for the icon's owner. Possible fix (not done): later instances forward to the first over the local port, but then closing the first client would take the shared server down.
 
-## Status (as of 2026-10-25)
+## Status (as of 2026-10-26)
 Working and verified:
+- All TODO.md items done. Live check in Claude Desktop after restart (2026-10-26): open, edit (trim+limiter), cue_sheet, export .mp3 (ffmpeg on PATH) and .flac all worked.
 - Full tool surface via e2e test (synthetic tones: 120 BPM detected as 120.1, all 12 events found within ~1-4 ms).
 - Verified on a real MP3 (MONTAGEM ZORA (Slowed), 4:42, heavily clipped: -4.2 LUFS, decoded peak +4.5 dBFS): open, view, analyze, bass onsets, markers.
 - Waveform clipping display: columns blend blue -> red by share of clipped samples; axis widens to real peak (decoded MP3s overshoot 1.0) with dim red lines at +/-1.
@@ -83,7 +84,7 @@ Working and verified:
 5. Onset timing is about +/-10 ms generally (1-4 ms on clean synthetic attacks). `high` band is untested on real audio.
 6. ~~Spectrogram gridlines~~ fixed (F1): frequency/time gridlines are 14-20 % white alpha blends (`Canvas::blend`), so they no longer black out bright regions (checked on the real track's spectrogram).
 7. Tests: `cargo test` (33 tests: `session.rs`/`edit.rs` unit tests + `crates/sense-core/tests/core.rs` for edit ops, onset/tempo/silence/loudness on synthetic signals, PNG render smoke) plus the two Python scripts. Whole file lives in RAM as f32. Waveform scans samples directly (no peak pyramid; measured F2: 4:42 stereo full view 0.09 s, spectrogram 0.18 s, so not needed).
-8. `export` writes WAV natively; `.mp3`/`.opus` (D2) shell out to ffmpeg (`encode.rs`), which is **not installed on this machine**, so real encoding is UNVERIFIED (arguments + temp-file/rename + missing-ffmpeg error are tested with a stub batch file).
+8. `export` writes WAV natively; `.mp3`/`.opus` (D2) shell out to ffmpeg (`encode.rs`), verified with a real ffmpeg (gyan.dev essentials 2026-10-22, unzipped to Downloads/ffmpeg-extracted, used via `SENSEMCP_FFMPEG`, not on PATH): 10 s excerpt -> mp3 192k (241 KB) and opus 96k (123 KB) reopened with exact durations; a .wma opened through the fallback. Also stub-tested.
 
 ## Roadmap
 The live checklist is `TODO.md` (state for the loop). `LOOP_PROMPT.md` is the prompt to start an autonomous loop session: `/loop` + checklist + decision rules. Summary of areas (order below is the intended order):
@@ -113,4 +114,4 @@ The live checklist is `TODO.md` (state for the loop). `LOOP_PROMPT.md` is the pr
 - C4: time-stretch/pitch-shift = in-house WSOLA time-stretch (0.5x-2x) + pitch_shift as stretch then resample (duration kept); ops `time_stretch {factor | to_duration, start?, end?}` and `pitch_shift {semitones}`. No new dependency.
 - D1: FLAC export via the pure-Rust `flacenc` crate (MIT/Apache), verified by round-trip decode. ffmpeg not required for FLAC.
 - E1: document the per-process session limitation (server instructions + `info` note); no shared store.
-- F3/F2/D2/D3: README refreshed; F2 not needed (measured); D2/D3 need ffmpeg and were only stub-tested.
+- F3/F2/D2/D3: README refreshed; F2 not needed (measured); D2/D3 verified with a real ffmpeg (now on the user's PATH).
