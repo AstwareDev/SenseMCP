@@ -1,12 +1,15 @@
 pub mod analysis;
 pub mod audio;
+pub mod beat;
 pub mod cue;
 pub mod denoise;
 pub mod edit;
 pub mod encode;
+pub mod kinetics;
 pub mod loops;
 pub mod render;
 pub mod session;
 pub mod stft;
 pub mod stretch;
+pub mod timbre;
 pub mod timespec;

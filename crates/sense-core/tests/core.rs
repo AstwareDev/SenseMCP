@@ -644,3 +644,40 @@ fn flac_loud_24bit_never_bigger_than_raw_and_lossless() {
     }
     let _ = std::fs::remove_file(&p);
 }
+
+/// 120 BPM click train: the beat grid + phase ramp must be ~0 at every click and every AV series finite and in range.
+#[test]
+fn av_metrics_on_click_train() {
+    use sense_core::{beat, kinetics, timbre};
+    let rate = 22050u32;
+    let mut x = vec![0f32; rate as usize * 12];
+    let clicks: Vec<f64> = (0..23).map(|k| 0.25 + 0.5 * k as f64).collect();
+    for &t in &clicks {
+        let s = (t * rate as f64) as usize;
+        for i in 0..(0.01 * rate as f64) as usize {
+            x[s + i] = 0.8 * (2.0 * std::f32::consts::PI * 1500.0 * i as f32 / rate as f32).sin();
+        }
+    }
+    let a = Audio { rate, ch: vec![x.clone(), x] };
+    let (_, flux, hop) = analysis::onsets(&a, Band::Full, 0.5, 0.05);
+    let grid = beat::beat_grid(&flux, hop, rate, a.duration(), (100.0, 140.0)).expect("tempo");
+    let fps = 24.0;
+    let n = (a.duration() * fps).ceil() as usize;
+    let bp = beat::beat_phase(&grid, fps, n).unwrap();
+    for &t in &clicks[2..21] {
+        let p = bp[(t * fps).round() as usize].beat_phase;
+        assert!(p.min(1.0 - p) < 0.13, "phase {p} at click {t}");
+    }
+    assert!(bp.iter().all(|b| (0.0..1.0).contains(&b.beat_phase)));
+    let env = analysis::envelope(&a, fps, 80.0);
+    for k in kinetics::kinetics(&env, fps) {
+        assert!(k.level_vel.is_finite() && k.level_acc.is_finite() && k.high_acc.is_finite());
+    }
+    for s in kinetics::stereo(&a, fps, n) {
+        assert!((-1.0..=1.0).contains(&s.corr) && s.width == 0.0);
+    }
+    for t in timbre::timbre(&a, fps, n) {
+        assert!((0.0..=1.0).contains(&t.zcr) && (0.0..=rate as f32 / 2.0).contains(&t.centroid_hz) && (0.0..=1.0).contains(&t.centroid_norm));
+        assert!(t.crest_db >= 0.0 && t.spec_crest >= 1.0 && (0.0..=1.0).contains(&t.flatness));
+    }
+}

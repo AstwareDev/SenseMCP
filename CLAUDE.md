@@ -23,6 +23,9 @@ crates/sense-core/        library, no MCP dependency
   render.rs               waveform + spectrogram -> PNG; 3x5 bitmap font (no font dep); shared plot area so
                           stacked views align in time
   cue.rs                  cue sheet text score (tempo/beat grid, sections, kick/snare/hat frames, digit energy curves) + markers CSV with timecode
+  kinetics.rs             envelope velocity/acceleration (central diff, per second) + Mid/Side stereo (width, width_var, corr); unit-tested
+  timbre.rs               per-frame ZCR, spectral centroid (Hz + log-normalised), crest dB, spectral crest, flatness; unit-tested
+  beat.rs                 beat_grid (per-segment grids when tempo_map shows tempo changes) + beat_phase (index + 0..1 ramp per frame); unit-tested
   denoise.rs              spectral-subtraction noise reduction (STFT 2048, hop 512, 3x over-subtraction, gain smoothing)
   encode.rs               mp3/opus export through optional ffmpeg (SENSEMCP_FFMPEG or PATH); temp output then rename
   stretch.rs              WSOLA time-stretch (all channels share segment positions) + pitch_shift (stretch then sinc resample_ratio)
@@ -31,6 +34,7 @@ crates/sense-core/        library, no MCP dependency
   session.rs              Store of sessions; undo history = Vec<Arc<Audio>> snapshots (cap 64); batch edit is atomic
 crates/sensemcp/src/main.rs   rmcp 3.7 server: #[tool_router] tools, Windows tray (tray-icon + tao)
 tests/e2e.py              synthetic-signal JSON-RPC test:  python -I tests/e2e.py <abs path to exe>
+tests/synth_av.py         synthetic AV-metric test (sine, driven+limited, 120 BPM clicks, silence, mono) via export_data:  python -I tests/synth_av.py <abs exe>
 tests/real.py             real-file test: python -I tests/real.py <exe> <audio> <outdir>   (env BAND=bass|high|full)
 README.md                 user-facing summary
 ```
@@ -52,6 +56,10 @@ README.md                 user-facing summary
 - `open` (D3, done): symphonia first; if that fails on an existing file, `Audio::load_with` converts via ffmpeg to a temp 32f WAV (`encode::decode_with_ffmpeg`) and loads that; errors carry both failures. Verified with a real ffmpeg on a .wma file.
 - `edit` ops `time_stretch {factor 0.5-2 | to_duration, start?, end?}` and `pitch_shift {semitones -12..12}` (C4, done, WSOLA ~46 ms frames, +/-12 ms search). Tests: duration exact, pitch within 1-1.5 % for sines at 0.7-2x and -12..+12 st, drum hits land within 30 ms of the stretched grid, stereo stays identical. Real track (40 s): x1.25 stretch 0.57 s, pulse scaled exactly (forced tempo range gave 81.4 BPM = 101.9/1.25; unforced analyze got confused at 108.9, conf 0.24); pitch -2 st kept duration and tempo. Region stretch has no crossfade at its joins. **Quality (smearing, artefacts) not judged by ear**.
 - `export` .flac (D1, done) via pure-Rust `flacenc` 0.5 (Apache-2.0): 16 or 24 bit, round-trip verified sample-exact through symphonia. Two workarounds in `encode::export_flac`: (1) STREAMINFO min block size is patched to the max (flacenc writes the short last block there, symphonia then rejects the file); (2) if flacenc's output is bigger than raw PCM (it expands loud 24-bit material because Rice params cap at 14) the file is re-encoded with verbatim subframes. Real track (4:42, limited): 16-bit 33.8 MB vs 49.7 MB raw; 24-bit 74.0 MB (~raw, no gain on this loud track). No ffmpeg needed.
+- G1 (done): `export_data` has extra columns `level|low|mid|high_vel` (1/s) and `_acc` (1/s^2), signed, plus `width` (side/mid RMS, 0 mono..1 hard-panned, cap 4), `width_var` (last 8 frames) and `corr` (-1..1; mono/silence = 1; one silent channel = 0). `cue_sheet` adds `acc`/`wide` digit lines + a `stereo:` summary (4.2 KB total on the real track). Real track: width mean 0.34, corr mean 0.77, max |level_acc| 526 at 24 fps; wide digits rise at the stereo-wide fade-out. Not judged by ear; cue_sheet `acc` is at the coarse curve step, use export_data for per-frame values.
+- G2 (done): `export_data` columns `zcr, centroid_hz, centroid_norm, crest_db, spec_crest, flatness`; `cue_sheet` adds `cent`/`crest` digit lines + `timbre:` summary (point samples of one 2048-sample window per curve step, not averages). Unit tests: sine ZCR = 2f/rate, centroid, crest 3.01 dB, clipped square ~0 dB, noise flat, silence/tiny inputs defined. Real track: zcr mean 0.051, centroid mean 2.7 kHz, crest mean 6.9 dB, flatness 0.025. Not judged by ear.
+- G3 (done): `export_data` columns `beat_index, beat_phase` (empty/null if no tempo; args `tempo_min`/`tempo_max` as in analyze); `cue_sheet` has one line describing them. Phase interpolates the actual beat list (per-segment grids when `tempo_map` finds >1 segment, global grid otherwise); extrapolates with the nearest interval at the ends, negative index before the first beat. Tempo-change grids tested only on constructed beat lists, not on a real tempo-changing track. Real track: index -1..478, phase in [0,1) and strictly rising within every beat; kick phases cluster near 0.04 / 0.34 / 0.54 (on-beat + off-beats at 101.9 BPM). Not judged by ear.
+- G4 (done): `tests/synth_av.py` (ranges, finite values, sine ZCR = 2f/rate, centroid, crest 3 dB, identical channels width 0/corr 1, click-train phase within 0.015 of a beat at clicks, silence/mono defined), `tests/real.py` G1-G3 range checks on the real track, and cargo tests `av_metrics_on_click_train` + per-module unit tests (kinetics hard-panned width 1 / corr 0, opposite phase corr -1, clipped-square crest ~0 dB). 44 cargo tests total. Gap: the tools have no pan op, so hard-panned/clipped cases are covered by Rust unit tests, not the MCP-level script.
 - Outputs are compact JSON with floats rounded to 3 decimals.
 
 ## How it is deployed (Claude Desktop, not the terminal)
@@ -59,7 +67,7 @@ README.md                 user-facing summary
 - **Claude Desktop launches one `sensemcp.exe` per client (chat, Code sessions, ...) at app start and keeps it running.** Tool changes only take effect after fully quitting the app (tray icon -> Quit, not just closing the window) and reopening.
 - **Rebuild gotcha:** a running exe is locked, so `cargo build --release` fails with "Access is denied (os error 5)". Fix without quitting the app: rename the running file, then build:
   `cd target/release && mv sensemcp.exe sensemcp.oldN.exe && cd ../.. && cargo build --release`
-  (Windows allows renaming a running exe.) Delete the `.old*.exe` files after the next app restart. Currently present: `sensemcp.old21.exe`.
+  (Windows allows renaming a running exe.) Delete the `.old*.exe` files after the next app restart. Currently present: `sensemcp.old24.exe`.
 - For testing a build without touching the deployed exe: `cargo build --release --target-dir target-test`, then run the Python test scripts against it. Delete `target-test` afterwards.
 
 ## Tray icon
@@ -87,7 +95,7 @@ Working and verified:
 8. `export` writes WAV natively; `.mp3`/`.opus` (D2) shell out to ffmpeg (`encode.rs`), verified with a real ffmpeg (gyan.dev essentials 2026-10-22, unzipped to Downloads/ffmpeg-extracted, used via `SENSEMCP_FFMPEG`, not on PATH): 10 s excerpt -> mp3 192k (241 KB) and opus 96k (123 KB) reopened with exact durations; a .wma opened through the fallback. Also stub-tested.
 
 ## Roadmap
-The live checklist is `TODO.md` (state for the loop). `LOOP_PROMPT.md` is the prompt to start an autonomous loop session: `/loop` + checklist + decision rules. Summary of areas (order below is the intended order):
+The live checklist is `TODO.md` (state for the loop). `LOOP_PROMPT_G.md` is the current loop prompt (TODO group G: AV visualizer features); the older `LOOP_PROMPT.md` covered groups A-F, all done. `LOOP_PROMPT.md` is the prompt to start an autonomous loop session: `/loop` + checklist + decision rules. Summary of areas (order below is the intended order):
 1. Fix memory cap on history (Known issue 1); clamp/validate edit times (2).
 2. Motion-graphics features:
    - Beat-snap helpers: cut/trim/fade "at beat N" or snap a time to the nearest onset/beat; seamless loop finder + loop crossfade.
@@ -115,3 +123,6 @@ The live checklist is `TODO.md` (state for the loop). `LOOP_PROMPT.md` is the pr
 - D1: FLAC export via the pure-Rust `flacenc` crate (MIT/Apache), verified by round-trip decode. ffmpeg not required for FLAC.
 - E1: document the per-process session limitation (server instructions + `info` note); no shared store.
 - F3/F2/D2/D3: README refreshed; F2 not needed (measured); D2/D3 verified with a real ffmpeg (now on the user's PATH).
+- G1: kinetics + stereo live in `export_data` columns (full res: `<band>_vel`, `<band>_acc` signed, `width`, `width_var`, `corr`) and as extra `cue_sheet` digit lines (accel magnitude, width) plus a one-line stereo summary. Derivatives: central difference on the existing release-smoothed envelope, per-second units (vel = (e[t+1]-e[t-1])*fps/2, acc = (e[t+1]-2e[t]+e[t-1])*fps^2), not normalized. Mono: width 0, corr 1.
+- G2: micro-timbral = export_data columns (zcr, centroid_hz, centroid_norm, crest_db, spec_crest, flatness) + cue_sheet digit lines (cent, crest) + timbre summary. 2048-sample window centred on each frame; centroid_norm = log(c/20)/log(nyq/20) clamped 0..1; crest_db raw dB; silence: zcr 0, centroid 0/0, crest_db 0, spec_crest 1, flatness 0.
+- G3: `beat_phase` (0..1) + `beat_index` columns in export_data (and in JSON frames) + one cue_sheet line. Phase interpolates between the detected beat list (follows tempo drift/changes); before the first beat / after the last it extrapolates with the nearest interval (beat_index negative before the first). export_data accepts tempo_min/tempo_max like analyze.

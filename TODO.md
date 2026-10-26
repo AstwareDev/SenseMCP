@@ -34,3 +34,9 @@ Rules: one item per loop iteration, in order, unless a decision is blocked on th
 - [x] F1. Spectrogram gridlines: draw semi-transparent so they don't black out bright regions.
 - [x] F2. Peak pyramid or cached min/max for very long files (only if profiling shows `view` is slow). (Measured, not needed: on the 4:42 stereo track full waveform view 0.09 s, spectrogram 0.18 s, analyze 2.4 s, open 0.8 s.)
 - [x] F3. README refresh to match the final tool surface.
+
+## G. Advanced AV Visualizer Extraction (Phonk / High-Density Analysis)
+- [x] G1. Phase & Kinetic extraction: Calculate first/second envelope derivatives (acceleration) and Mid/Side energy variance per frame for camera rigging.
+- [x] G2. Micro-Timbral features: Implement frame-by-frame Zero-Crossing Rate (ZCR) and Spectral Centroid/Crest calculations to drive distortion and glitch shaders.
+- [x] G3. Beat-Relative Ramps: Update `cue_sheet` or add a tracking output that provides a normalized float (0.0-1.0) indicating exact positioning between beats for smooth animation interpolation.
+- [x] G4. Update e2e tests: Add validation inside `tests/real.py` ensuring multi-band outputs yield predictable float ranges for these specialized AV metrics under clipped/distorted synthetic tracks.

@@ -206,6 +206,9 @@ struct ExportDataArgs {
     release_ms: Option<f64>,
     /// JSON only: also include onsets and beat grid markers (default true).
     include_markers: Option<bool>,
+    /// Tempo range for beat_phase / beat grid, as in analyze (default 60-200 BPM): force half/double time.
+    tempo_min: Option<f64>,
+    tempo_max: Option<f64>,
     overwrite: Option<bool>,
 }
 
@@ -489,7 +492,7 @@ impl Sense {
     }
 
     #[tool(
-        description = "Export per-video-frame audio-reactive data for motion graphics: level/low/mid/high curves (0..1) sampled at fps, as CSV or JSON. JSON also carries onset and beat markers with frame numbers."
+        description = "Export per-video-frame audio-reactive data for motion graphics: level/low/mid/high curves (0..1) sampled at fps, their velocity and acceleration (<band>_vel in 1/s, <band>_acc in 1/s^2, signed), and stereo features (width = side/mid RMS ratio, 0 mono .. 1 hard-panned, capped at 4; width_var = variance over the last 8 frames; corr = L/R correlation -1..1, 1 for mono), beat_index + beat_phase (0..1 ramp between detected beats, follows tempo changes; empty/null when no tempo is found; tempo_min/tempo_max force half/double time), and micro-timbre for distortion/glitch shaders (zcr 0..1, centroid_hz, centroid_norm log 20 Hz..Nyquist 0..1, crest_db peak/RMS, spec_crest >= 1, flatness 0..1; silence gives defined defaults), as CSV or JSON. JSON also carries onset and beat markers with frame numbers."
     )]
     fn export_data(&self, Parameters(a): Parameters<ExportDataArgs>) -> Result<CallToolResult, String> {
         if !(a.fps > 0.0 && a.fps <= 240.0) {
@@ -505,17 +508,53 @@ impl Sense {
         }
         let audio = self.store.lock().unwrap().get(&a.id).map_err(|e| e.to_string())?.current();
         let env = analysis::envelope(&audio, a.fps, a.release_ms.unwrap_or(80.0));
+        let kin = sense_core::kinetics::kinetics(&env, a.fps);
+        let ster = sense_core::kinetics::stereo(&audio, a.fps, env.len());
+        let tim = sense_core::timbre::timbre(&audio, a.fps, env.len());
+        let range = (a.tempo_min.unwrap_or(60.0), a.tempo_max.unwrap_or(200.0));
+        if !(range.0 > 20.0 && range.1 > range.0) {
+            return Err("tempo_min must be > 20 and tempo_max > tempo_min".into());
+        }
+        let (_, flux, hop) = analysis::onsets(&audio, analysis::Band::Full, 0.5, 0.05);
+        let grid = sense_core::beat::beat_grid(&flux, hop, audio.rate, audio.duration(), range);
+        let bp = grid.as_ref().and_then(|g| sense_core::beat::beat_phase(g, a.fps, env.len()));
         let body = if lower.ends_with(".csv") {
-            let mut s = String::from("frame,time,level,low,mid,high\n");
-            for f in &env {
-                s += &format!("{},{:.4},{:.4},{:.4},{:.4},{:.4}\n", f.frame, f.time, f.level, f.low, f.mid, f.high);
+            let mut s = String::from("frame,time,level,low,mid,high,level_vel,level_acc,low_vel,low_acc,mid_vel,mid_acc,high_vel,high_acc,width,width_var,corr,zcr,centroid_hz,centroid_norm,crest_db,spec_crest,flatness,beat_index,beat_phase
+");
+            for ((((f, k), t), m), i) in env.iter().zip(&kin).zip(&ster).zip(&tim).zip(0..) {
+                s += &format!(
+                    "{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.3},{:.2},{:.3},{:.2},{:.3},{:.2},{:.3},{:.2},{:.4},{:.5},{:.4},{:.4},{:.1},{:.4},{:.2},{:.2},{:.4},{}
+",
+                    f.frame, f.time, f.level, f.low, f.mid, f.high, k.level_vel, k.level_acc, k.low_vel, k.low_acc, k.mid_vel, k.mid_acc, k.high_vel, k.high_acc, t.width, t.width_var, t.corr, m.zcr, m.centroid_hz, m.centroid_norm, m.crest_db, m.spec_crest, m.flatness,
+                    bp.as_ref().map(|b| format!("{},{:.4}", b[i].beat_index, b[i].beat_phase)).unwrap_or_else(|| ",".into())
+                );
             }
             s
         } else {
+            let frames: Vec<serde_json::Value> = env
+                .iter()
+                .zip(&kin)
+                .zip(&ster)
+                .zip(&tim)
+                .zip(0..)
+                .map(|((((f, k), t), m), i)| {
+                    let mut v = serde_json::to_value(f).unwrap_or_default();
+                    for x in [serde_json::to_value(k), serde_json::to_value(t), serde_json::to_value(m)].into_iter().flatten() {
+                        if let (Some(m), serde_json::Value::Object(o)) = (v.as_object_mut(), x) {
+                            m.extend(o);
+                        }
+                    }
+                    if let (Some(b), Some(m)) = (bp.as_ref(), v.as_object_mut()) {
+                        m.insert("beat_index".into(), json!(b[i].beat_index));
+                        m.insert("beat_phase".into(), json!(r3(b[i].beat_phase as f64)));
+                    }
+                    v
+                })
+                .collect();
             let mut v = json!({
                 "fps": a.fps, "sample_rate": audio.rate, "duration": r3(audio.duration()),
                 "bands_hz": {"low": [20, 250], "mid": [250, 4000], "high": [4000, audio.rate / 2]},
-                "frames": env,
+                "frames": frames,
             });
             if a.include_markers.unwrap_or(true) {
                 let (ons, flux, hop) = analysis::onsets(&audio, analysis::Band::Full, 0.5, 0.05);

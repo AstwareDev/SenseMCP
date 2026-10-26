@@ -2,6 +2,7 @@
 //! enough to drive an animation written in any renderer.
 use crate::analysis::{self, Band};
 use crate::audio::Audio;
+use crate::kinetics;
 
 pub struct Marker {
     pub time: f64,
@@ -111,6 +112,8 @@ pub fn cue_sheet(a: &Audio, name: &str, fps: f64, step: f64, max_events: usize, 
         // the beat grid is perfectly regular, so describe it instead of listing every beat
         if let (Some(b0), Some(b1)) = (tp.beats.first(), tp.beats.get(1)) {
             out += &format!("beat grid: {} beats, first at frame {}, every {:.2} frames (beat n = first + n*period)\n", tp.beats.len(), ((b0 + t0) * fps).round() as i64, (b1 - b0) * fps);
+            out += "beat_phase: export_data columns beat_index + beat_phase = 0..1 ramp from each beat to the next (follows tempo changes; negative index before the first beat)
+";
         }
         markers.extend(tp.beats.iter().map(|&time| Marker { time: time + t0, label: "beat" }));
     }
@@ -123,6 +126,38 @@ pub fn cue_sheet(a: &Audio, name: &str, fps: f64, step: f64, max_events: usize, 
     for (n, g) in [("level", col(|f| f.level)), ("low  ", col(|f| f.low)), ("mid  ", col(|f| f.mid)), ("high ", col(|f| f.high))] {
         out += &format!("{n}: {}\n", digits(&g));
     }
+    // kinetics + stereo at the curve step
+    let cfps = 1.0 / step;
+    let acc: Vec<f32> = {
+        let lv: Vec<f32> = env.iter().map(|f| f.level).collect();
+        let a: Vec<f32> = kinetics::derivatives(&lv, cfps).1.iter().map(|x| x.abs()).collect();
+        let m = a.iter().cloned().fold(1e-9f32, f32::max);
+        a.iter().map(|x| x / m).collect()
+    };
+    let st = kinetics::stereo(a, cfps, env.len());
+    let n = st.len().max(1) as f32;
+    out += &format!("acc  : {}
+", digits(&acc));
+    out += &format!("wide : {}
+", st.iter().map(|s| char::from(b'0' + (s.width.clamp(0.0, 1.0) * 9.0).round() as u8)).collect::<String>());
+    out += &format!(
+        "stereo: width {:.2} avg (0 mono, 1 hard-panned), corr {:.2} avg, min {:.2}{}; acc = |level acceleration| (dB digits), wide = side/mid 0-9 linear
+",
+        st.iter().map(|s| s.width).sum::<f32>() / n,
+        st.iter().map(|s| s.corr).sum::<f32>() / n,
+        st.iter().map(|s| s.corr).fold(1.0f32, f32::min),
+        if a.ch.len() < 2 { " (mono)" } else { "" }
+    );
+    let tb = crate::timbre::timbre(a, cfps, env.len());
+    let tn = tb.len().max(1) as f32;
+    let dig = |x: f32| char::from(b'0' + (x.clamp(0.0, 1.0) * 9.0).round() as u8);
+    out += &format!("cent : {}
+", tb.iter().map(|t| dig(t.centroid_norm)).collect::<String>());
+    out += &format!("crest: {}
+", tb.iter().map(|t| dig(t.crest_db / 20.0)).collect::<String>());
+    let (zc, ce, cr) = (tb.iter().map(|t| t.zcr).sum::<f32>() / tn, tb.iter().map(|t| t.centroid_hz).sum::<f32>() / tn, tb.iter().map(|t| t.crest_db).sum::<f32>() / tn);
+    out += &format!("timbre: zcr avg {zc:.3}, centroid avg {:.2} kHz, crest avg {cr:.1} dB{}; cent = log centroid 20 Hz-Nyquist 0-9, crest = 0-20 dB
+", ce / 1000.0, if cr < 3.0 { " (hard clipped/squashed)" } else { "" });
     markers.sort_by(|a, b| a.time.total_cmp(&b.time));
     CueSheet { text: out, markers }
 }
